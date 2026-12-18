@@ -1,252 +1,227 @@
-# Lab Guide — Hosting a Static Website on Azure Blob Storage
+# Azure Lab 01 — Hosting a Static Website on Azure Blob Storage
 
-| | |
-|---|---|
-| **Estimated time** | 30 minutes |
-| **Difficulty** | Beginner |
-| **Cost** | A few cents or less with Standard LRS, and $0 once cleaned up |
+![Azure](https://img.shields.io/badge/Azure-Blob%20Storage-0078D4?logo=microsoftazure&logoColor=white)
+![Level](https://img.shields.io/badge/Level-Beginner-green)
+![Time](https://img.shields.io/badge/Time-~30%20min-lightgrey)
+![Cost](https://img.shields.io/badge/Cost-Pennies%20(LRS)-brightgreen)
 
-This guide covers each step two ways: the **Azure Portal** (click-through) and the **Azure CLI** (repeatable). Every step ends with a check so you know it worked before moving on.
+A serverless, public website built with Azure Blob Storage's **static website** feature: no VMs, no web server, no OS to patch. The lab covers how PaaS hosting works, and then looks at it from a security engineer's point of view: what's exposed, what's protected by default, and what I'd harden before calling it production-ready.
+
+## Video walkthrough
+
+[![Watch the walkthrough on Loom](https://cdn.loom.com/sessions/thumbnails/89db9f2317c34f9fafa8fd44f568a780-with-play.gif)](https://www.loom.com/share/89db9f2317c34f9fafa8fd44f568a780)
+
+[Watch the full walkthrough on Loom](https://www.loom.com/share/89db9f2317c34f9fafa8fd44f568a780)
 
 ---
 
-## 1. Objective
+## Table of contents
 
-Deploy a public website without building a server. Azure Blob Storage's static website feature serves HTML, CSS, JS and images straight from a storage container. You manage the content and Azure manages the infrastructure, which is the core idea behind **PaaS / serverless** hosting.
+- [Video walkthrough](#video-walkthrough)
+- [What this lab shows](#what-this-lab-shows)
+- [Architecture](#architecture)
+- [Repository layout](#repository-layout)
+- [Quick start (Azure CLI)](#quick-start-azure-cli)
+- [Validation](#validation)
+- [Security review](#security-review)
+- [Clean up](#clean-up)
+- [Lessons learned](#lessons-learned)
+- [Next steps](#next-steps)
 
-## 2. Architecture
+---
+
+## What this lab shows
+
+| Skill | How it shows up here |
+|---|---|
+| Azure resource organization | Resource group and naming convention (`rg-lab01-<name>`, `stlab01<name>`) |
+| PaaS / serverless hosting | Static website endpoint serves content straight from the `$web` container |
+| Infrastructure from the CLI | Repeatable `deploy.sh` / `cleanup.sh` scripts alongside the portal steps |
+| Identity-based data access | Uploads use Entra ID (`--auth-mode login`) with **Storage Blob Data Contributor** instead of account keys |
+| Secure defaults | HTTPS only, TLS 1.2 minimum, anonymous blob access disabled on the blob endpoint |
+| Verification | `curl` checks for the 200 / 404 behavior and HTTPS enforcement |
+| Cost and lifecycle hygiene | LRS redundancy, full teardown by deleting the resource group |
+
+---
+
+## Architecture
+
+### High-level overview
 
 ```mermaid
 flowchart LR
-    user(["Visitor (Internet)"]) -- "HTTPS" --> url["Primary endpoint<br/>stlab01yourname.zNN.web.core.windows.net"]
-    url --> sa["Storage Account<br/>stlab01yourname"]
-    sa --> c["$web container"]
-    c --> i["index.html"]
-    c -.-> e["404.html"]
+    user(["Visitor<br/>(Internet)"])
+
+    subgraph azure["Azure Subscription"]
+        subgraph rg["Resource Group: rg-lab01-yourname (East US)"]
+            subgraph sa["Storage Account: stlab01yourname<br/>Standard / LRS / StorageV2"]
+                web["Static website endpoint<br/>https://stlab01yourname.zNN.web.core.windows.net"]
+                blob["Blob endpoint<br/>https://stlab01yourname.blob.core.windows.net<br/>(private — no anonymous access)"]
+                subgraph container["Container: $web"]
+                    idx["index.html"]
+                    err["404.html"]
+                end
+            end
+        end
+    end
+
+    user -- "HTTPS GET (anonymous, read-only)" --> web
+    web --> idx
+    web -. "missing path" .-> err
+    blob --- container
 ```
 
-## 3. Prerequisites
+The static website endpoint is the only thing exposed to the public. It's read-only and serves whatever sits in `$web`. The regular blob endpoint for the same account stays private.
 
-- [ ] Active Azure subscription (Free Tier is fine)
-- [ ] A text editor (VS Code, Notepad, TextEdit)
-- [ ] *(CLI path)* Azure CLI 2.50+ and `az login` completed
-- [ ] *(CLI path)* Permission to assign roles on the resource group (Owner or User Access Administrator)
+### Deployment flow and trust boundaries
 
-## 4. Variables (naming convention)
+```mermaid
+flowchart TB
+    subgraph local["Operator workstation"]
+        dev["Engineer<br/>(Azure CLI / Portal)"]
+        files["site/index.html<br/>site/404.html"]
+    end
 
-Set these once. Every command below uses them.
+    subgraph control["Azure control plane (ARM)"]
+        arm["Azure Resource Manager<br/>RBAC: Contributor on RG"]
+    end
 
-| Variable | Value | Notes |
+    subgraph data["Azure data plane"]
+        sa["Storage Account<br/>Blob service"]
+        web["$web container"]
+    end
+
+    entra["Microsoft Entra ID"]
+    internet(["Public Internet"])
+
+    dev -- "1. az login" --> entra
+    dev -- "2. Create RG + storage account<br/>enable static website" --> arm
+    arm --> sa
+    dev -- "3. Upload files (OAuth token)<br/>RBAC: Storage Blob Data Contributor" --> web
+    files --> dev
+    internet -- "4. HTTPS GET (read-only)" --> web
+
+    classDef boundary stroke-dasharray: 5 5
+    class local,control,data boundary
+```
+
+| Boundary | Who crosses it | How it's controlled |
 |---|---|---|
-| `NAME` | `<yourname>` | Lowercase letters and numbers only |
-| `RG` | `rg-lab01-${NAME}` | Resource group |
-| `LOCATION` | `eastus` | Portal shows "(US) East US" |
-| `SA` | `stlab01${NAME}` | 3–24 chars, lowercase letters and numbers, **globally unique** |
+| Workstation → Entra ID | Engineer | Interactive sign-in (MFA through Conditional Access if configured) |
+| Workstation → ARM (control plane) | Engineer | Azure RBAC on the resource group |
+| Workstation → Blob data plane | Engineer | Entra ID token + Storage Blob Data Contributor scoped to the storage account |
+| Internet → static website endpoint | Anyone | Read-only, HTTPS only (secure transfer required), TLS 1.2+ |
 
-```bash
-export NAME="<yourname>"
-export RG="rg-lab01-${NAME}"
-export LOCATION="eastus"
-export SA="stlab01${NAME}"
+---
+
+## Repository layout
+
+```
+azure-lab-01-static-website/
+├── README.md                    # You are here
+├── docs/
+│   ├── lab-guide.md             # Full step-by-step (Portal + CLI), verification, troubleshooting
+│   ├── security-review.md       # Attack surface, controls, hardening checklist
+│   └── screenshots/             # Portal screenshots from my run of the lab
+├── site/
+│   ├── index.html               # Home page
+│   └── 404.html                 # Custom error page
+└── scripts/
+    ├── deploy.sh                # One-shot deployment with secure defaults
+    └── cleanup.sh               # Deletes the resource group
 ```
 
 ---
 
-## 5. Step-by-step
+## Quick start (Azure CLI)
 
-### Phase 1 — Create the resource group
+**Prerequisites:** an Azure subscription (Free Tier works), [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) 2.50+, and Owner or User Access Administrator on the subscription or resource group so you can assign yourself the data role.
 
-A resource group is a logical container. Everything in this lab goes in one, so cleanup is a single delete.
-
-**Portal**
-1. Sign in to [portal.azure.com](https://portal.azure.com).
-2. Search **Resource groups** → **+ Create**.
-3. **Subscription:** yours · **Resource group:** `rg-lab01-<yourname>` · **Region:** (US) East US.
-4. **Review + create** → **Create**.
-
-**CLI**
 ```bash
-az group create --name "$RG" --location "$LOCATION"
+git clone https://github.com/0x5erotonin/azure-lab-01-static-website.git
+cd azure-lab-01-static-website
+
+az login
+
+# Storage account names: 3–24 chars, lowercase letters and numbers only, globally unique
+export NAME="<yourname>"          # e.g. blayqe
+./scripts/deploy.sh
 ```
 
-**Verify:** `az group show -n "$RG" --query properties.provisioningState -o tsv` returns `Succeeded`.
+The script prints the site URL when it finishes. For the click-through portal version and an explanation of every step, see **[docs/lab-guide.md](docs/lab-guide.md)**.
 
 ---
 
-### Phase 2 — Create the storage account
+## Validation
 
-**Portal**
-1. Search **Storage accounts** → **+ Create**.
-2. **Basics** tab:
-   - **Resource group:** `rg-lab01-<yourname>`
-   - **Storage account name:** `stlab01<yourname>`
-   - **Region:** (US) East US
-   - **Performance:** Standard
-   - **Redundancy:** Locally-redundant storage (LRS), the cheapest option
-3. **Advanced** tab (security settings, shown as defaults in current portal versions):
-   - **Require secure transfer for REST API operations:** Enabled
-   - **Allow enabling anonymous access on individual containers:** Disabled
-   - **Minimum TLS version:** Version 1.2
-4. **Review + create** → wait for validation → **Create** → **Go to resource**.
-
-**CLI**
 ```bash
-az storage account create \
-  --name "$SA" \
-  --resource-group "$RG" \
-  --location "$LOCATION" \
-  --sku Standard_LRS \
-  --kind StorageV2 \
-  --https-only true \
-  --min-tls-version TLS1_2 \
-  --allow-blob-public-access false
+URL=$(az storage account show -n "stlab01${NAME}" -g "rg-lab01-${NAME}" \
+      --query "primaryEndpoints.web" -o tsv)
+
+curl -s -o /dev/null -w "%{http_code}\n" "$URL"              # expect 200
+curl -s -o /dev/null -w "%{http_code}\n" "${URL}nope.html"   # expect 404 (serves 404.html)
+curl -s -o /dev/null -w "%{http_code}\n" "${URL/https/http}" # expect 400 (HTTP rejected)
 ```
 
-> **Why these flags?** `--https-only` rejects plain HTTP. `--min-tls-version TLS1_2` blocks old, weak protocol versions. `--allow-blob-public-access false` keeps the regular blob endpoint private. The static website endpoint stays public either way, because that's how the feature works.
+| Check | Expected result |
+|---|---|
+| Home page | `200`, "Hello from the Cloud!" |
+| Missing page | `404`, custom 404 page shown |
+| Plain HTTP | Rejected, because secure transfer is required |
+| Anonymous read on the blob endpoint | Denied (`PublicAccessNotPermitted` / `ResourceNotFound`) |
 
-**Verify:**
-```bash
-az storage account show -n "$SA" -g "$RG" \
-  --query "{https:enableHttpsTrafficOnly, tls:minimumTlsVersion, anon:allowBlobPublicAccess}" -o table
-```
-Expect `True`, `TLS1_2`, `False`.
+<!-- Add your screenshots: -->
+<!-- ![Live site](docs/screenshots/live-site.png) -->
+<!-- ![Static website blade](docs/screenshots/static-website-enabled.png) -->
 
 ---
 
-### Phase 3 — Grant yourself data-plane access (CLI path)
+## Security review
 
-Creating the account uses **control-plane** permissions (Contributor). Uploading blobs with your Entra ID identity uses **data-plane** permissions, which is a separate role. Assigning it means you never have to handle the account's shared keys.
+The full write-up is in **[docs/security-review.md](docs/security-review.md)**. The short version:
+
+**Protected by default or configured here**
+- No compute to patch or harden, so there's no OS, SSH/RDP or web server attack surface
+- HTTPS enforced, minimum TLS 1.2
+- Anonymous access disabled on the blob endpoint, so only the static website endpoint is public
+- Uploads use Entra ID identities and RBAC instead of shared account keys
+
+**Accepted risk for a lab**
+- Content in `$web` is public by design, so anything uploaded there is world-readable
+- No WAF, DDoS shielding beyond platform defaults, or custom security headers (CSP, HSTS)
+- No logging enabled out of the box
+
+**What I'd add for production:** Azure Front Door (WAF, custom domain with managed TLS, security headers), diagnostic settings to Log Analytics, Defender for Storage, disabling shared key access, and a resource lock or CI/CD pipeline so content changes go through review.
+
+---
+
+## Clean up
 
 ```bash
-SA_ID=$(az storage account show -n "$SA" -g "$RG" --query id -o tsv)
-ME=$(az ad signed-in-user show --query id -o tsv)
-
-az role assignment create \
-  --assignee-object-id "$ME" \
-  --assignee-principal-type User \
-  --role "Storage Blob Data Contributor" \
-  --scope "$SA_ID"
+./scripts/cleanup.sh
+# or: az group delete -n "rg-lab01-${NAME}" --yes --no-wait
 ```
 
-> Role assignments can take **1–5 minutes** to take effect. If an upload returns `AuthorizationPermissionMismatch`, wait and retry.
-
-**Verify:** `az role assignment list --assignee "$ME" --scope "$SA_ID" --query "[].roleDefinitionName" -o tsv` shows `Storage Blob Data Contributor`.
-
-*(Portal path: the portal uploads with your signed-in session. If it says you lack permissions, add the same role under **Access control (IAM)** on the storage account.)*
+Deleting the resource group removes the storage account and everything in it.
 
 ---
 
-### Phase 4 — Enable static website hosting
+## Lessons learned
 
-**Portal**
-1. In the storage account's left menu, under **Data management**, select **Static website**.
-2. Set **Static website** to **Enabled**.
-3. **Index document name:** `index.html`
-4. **Error document path:** `404.html`
-5. **Save**.
-6. Copy the **Primary endpoint** URL (e.g. `https://stlab01yourname.z13.web.core.windows.net/`). This is your site's address.
-
-**CLI**
-```bash
-az storage blob service-properties update \
-  --account-name "$SA" \
-  --static-website \
-  --index-document index.html \
-  --404-document 404.html \
-  --auth-mode login
-
-az storage account show -n "$SA" -g "$RG" --query "primaryEndpoints.web" -o tsv
-```
-
-> Enabling the feature creates the `$web` container automatically.
-
-**Verify:** `az storage container exists --account-name "$SA" -n '$web' --auth-mode login` returns `"exists": true`.
+- **The file name is case-sensitive.** `Index.html` or `index.txt` returns a 404. Only `index.html` in `$web` works.
+- **Storage account names are globally unique** across all of Azure, not just your subscription.
+- **There are two endpoints with different exposure.** The static website endpoint (`*.web.core.windows.net`) is public. The blob endpoint (`*.blob.core.windows.net`) follows the container's access level, and `$web` is private.
+- **The control plane and data plane use separate RBAC roles.** Contributor lets you create the account but doesn't let you upload blobs with an Entra token. That needs a data role.
 
 ---
 
-### Phase 5 — Create the website files
+## Next steps
 
-The files are in [`site/`](../site). To build them by hand, save this as `index.html`:
-
-```html
-<!DOCTYPE html>
-<html>
-<head>
-  <title>My First Cloud Site</title>
-  <style>
-    body { font-family: sans-serif; text-align: center; margin-top: 50px; background-color: #f0f0f0; }
-    h1 { color: #0078d4; }
-  </style>
-</head>
-<body>
-  <h1>Hello from the Cloud!</h1>
-  <p>This site is hosted on Azure Blob Storage.</p>
-  <p>Deployed by: [Your Name]</p>
-</body>
-</html>
-```
-
-Then create a `404.html` (see [`site/404.html`](../site/404.html)).
+- [ ] Put Azure Front Door in front of the site (custom domain, managed certificate, WAF)
+- [ ] Send `StorageRead` / `StorageWrite` logs to Log Analytics and write a KQL query for unexpected writes to `$web`
+- [ ] Deploy content with GitHub Actions using OIDC federated credentials, with no stored secrets
+- [ ] Rebuild the infrastructure as Bicep
 
 ---
 
-### Phase 6 — Upload content
-
-**Portal**
-1. Left menu → **Data storage** → **Containers** → open **`$web`**.
-2. **Upload** → choose `index.html` and `404.html` → **Upload**.
-
-**CLI**
-```bash
-az storage blob upload-batch \
-  --account-name "$SA" \
-  --destination '$web' \
-  --source ./site \
-  --auth-mode login \
-  --overwrite
-```
-
-> Use single quotes around `'$web'`. With double quotes, your shell treats `$web` as an empty variable.
-
-**Verify:** `az storage blob list --account-name "$SA" -c '$web' --auth-mode login --query "[].name" -o tsv` lists `404.html` and `index.html`.
-
----
-
-### Phase 7 — Validation
-
-```bash
-URL=$(az storage account show -n "$SA" -g "$RG" --query "primaryEndpoints.web" -o tsv)
-
-curl -s "$URL" | grep -o "Hello from the Cloud!"                  # page content
-curl -s -o /dev/null -w "%{http_code}\n" "$URL"                    # 200
-curl -s -o /dev/null -w "%{http_code}\n" "${URL}does-not-exist"    # 404
-curl -s -o /dev/null -w "%{http_code}\n" "${URL/https/http}"       # HTTP rejected (400)
-```
-
-Open the URL in a browser. You should see **Hello from the Cloud!**
-
----
-
-## 6. Troubleshooting
-
-| Symptom | Likely cause | Fix |
-|---|---|---|
-| `404 - The requested content does not exist` | File isn't named exactly `index.html` (case-sensitive), or it's in the wrong container | Rename to `index.html` and confirm it's in `$web` |
-| `Storage account name is already taken` | Names are global across all of Azure | Add digits, e.g. `stlab01blayqe99` |
-| `AuthorizationPermissionMismatch` on upload | Data role missing or not propagated yet | Complete Phase 3 and wait a few minutes |
-| `$web` container not found | Static website not enabled, or shell expanded `$web` | Re-run Phase 4 and use single quotes |
-| Browser downloads the file instead of showing it | Wrong `Content-Type` on the blob | Re-upload with `upload-batch` (sets the type automatically) or set `--content-type text/html` |
-| `The account being accessed does not support http` | Secure transfer is required, which is expected | Use the `https://` URL |
-
----
-
-## 7. Clean up
-
-**Portal:** **Resource groups** → `rg-lab01-<yourname>` → **Delete resource group** → type the name → **Delete**.
-
-**CLI**
-```bash
-az group delete --name "$RG" --yes --no-wait
-```
-
-**Verify:** `az group exists -n "$RG"` returns `false` (after a few minutes).
+**Author:** Blayqe Forbes · [LinkedIn](https://www.linkedin.com/in/bforbes07/) · [GitHub](https://github.com/0x5erotonin)
