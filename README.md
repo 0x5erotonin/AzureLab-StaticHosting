@@ -69,7 +69,7 @@ A resource group is a logical container. Everything in this lab goes in one, so 
 az group create --name "$RG" --location "$LOCATION"
 ```
 
-✅ **Verify:** `az group show -n "$RG" --query properties.provisioningState -o tsv` returns `Succeeded`.
+**Verify:** `az group show -n "$RG" --query properties.provisioningState -o tsv` returns `Succeeded`.
 
 ---
 
@@ -84,8 +84,8 @@ az group create --name "$RG" --location "$LOCATION"
    - **Performance:** Standard
    - **Redundancy:** Locally-redundant storage (LRS), the cheapest option
 3. **Advanced** tab (security settings, shown as defaults in current portal versions):
-   - **Require secure transfer for REST API operations:** ✅ Enabled
-   - **Allow enabling anonymous access on individual containers:** ❌ Disabled
+   - **Require secure transfer for REST API operations:** Enabled
+   - **Allow enabling anonymous access on individual containers:** Disabled
    - **Minimum TLS version:** Version 1.2
 4. **Review + create** → wait for validation → **Create** → **Go to resource**.
 
@@ -104,7 +104,7 @@ az storage account create \
 
 > **Why these flags?** `--https-only` rejects plain HTTP. `--min-tls-version TLS1_2` blocks old, weak protocol versions. `--allow-blob-public-access false` keeps the regular blob endpoint private. The static website endpoint stays public either way, because that's how the feature works.
 
-✅ **Verify:**
+**Verify:**
 ```bash
 az storage account show -n "$SA" -g "$RG" \
   --query "{https:enableHttpsTrafficOnly, tls:minimumTlsVersion, anon:allowBlobPublicAccess}" -o table
@@ -130,7 +130,7 @@ az role assignment create \
 
 > Role assignments can take **1–5 minutes** to take effect. If an upload returns `AuthorizationPermissionMismatch`, wait and retry.
 
-✅ **Verify:** `az role assignment list --assignee "$ME" --scope "$SA_ID" --query "[].roleDefinitionName" -o tsv` shows `Storage Blob Data Contributor`.
+**Verify:** `az role assignment list --assignee "$ME" --scope "$SA_ID" --query "[].roleDefinitionName" -o tsv` shows `Storage Blob Data Contributor`.
 
 *(Portal path: the portal uploads with your signed-in session. If it says you lack permissions, add the same role under **Access control (IAM)** on the storage account.)*
 
@@ -160,7 +160,7 @@ az storage account show -n "$SA" -g "$RG" --query "primaryEndpoints.web" -o tsv
 
 > Enabling the feature creates the `$web` container automatically.
 
-✅ **Verify:** `az storage container exists --account-name "$SA" -n '$web' --auth-mode login` returns `"exists": true`.
+**Verify:** `az storage container exists --account-name "$SA" -n '$web' --auth-mode login` returns `"exists": true`.
 
 ---
 
@@ -208,7 +208,7 @@ az storage blob upload-batch \
 
 > Use single quotes around `'$web'`. With double quotes, your shell treats `$web` as an empty variable.
 
-✅ **Verify:** `az storage blob list --account-name "$SA" -c '$web' --auth-mode login --query "[].name" -o tsv` lists `404.html` and `index.html`.
+**Verify:** `az storage blob list --account-name "$SA" -c '$web' --auth-mode login --query "[].name" -o tsv` lists `404.html` and `index.html`.
 
 ---
 
@@ -249,4 +249,4 @@ Open the URL in a browser. You should see **Hello from the Cloud!**
 az group delete --name "$RG" --yes --no-wait
 ```
 
-✅ **Verify:** `az group exists -n "$RG"` returns `false` (after a few minutes).
+**Verify:** `az group exists -n "$RG"` returns `false` (after a few minutes).
